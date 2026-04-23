@@ -1159,29 +1159,35 @@ class Gemma4ForConditionalGeneration(
         else:
             fc_list = list(frame_counts)
 
-        pv_per_video = torch.split(pixel_values, fc_list, dim=0)
-        pp_per_video = torch.split(pixel_position_ids, fc_list, dim=0)
+        # All frames across all videos share the same max_patches /
+        # output_length because video preprocessing uses a fixed
+        # max_soft_tokens per frame. This lets us fold the previous
+        # per-video / per-frame Python loops into a single batched
+        # vision tower + projector forward.
+        max_patches = pixel_values.shape[1]
+        output_length = max_patches // pooling_k2
+        total_frames = pixel_values.shape[0]
+
+        vt_output = vt(
+            pixel_values, pixel_position_ids, output_length=output_length
+        )
+        hs = vt_output.last_hidden_state
+        # hs may be flat [total_frames * output_length, hidden] or
+        # batched [total_frames, output_length, hidden] depending on
+        # the vision tower implementation. Normalize to 3D.
+        if hs.dim() == 2:
+            hs = hs.view(total_frames, output_length, -1)
+        proj_out = self.embed_vision(inputs_embeds=hs.to(target_dtype))
 
         per_video_embeddings = []
-        for pv_chunk, pp_chunk in zip(pv_per_video, pp_per_video):
-            frame_embs = []
-            for i in range(pv_chunk.shape[0]):
-                pv = pv_chunk[i].unsqueeze(0)
-                pp = pp_chunk[i].unsqueeze(0)
-
-                max_patches = pv.shape[1]
-                output_length = max_patches // pooling_k2
-
-                vt_output = vt(pv, pp, output_length=output_length)
-                frame_emb = self.embed_vision(
-                    inputs_embeds=(
-                        vt_output.last_hidden_state.unsqueeze(0).to(target_dtype)
-                    )
-                ).squeeze(0)
-                frame_embs.append(frame_emb)
-
-            # Concatenate all frames of this video into one tensor.
-            per_video_embeddings.append(torch.cat(frame_embs, dim=0))
+        offset = 0
+        for nf in fc_list:
+            nf_int = int(nf)
+            video_frames = proj_out[offset:offset + nf_int]
+            per_video_embeddings.append(
+                video_frames.reshape(-1, video_frames.shape[-1])
+            )
+            offset += nf_int
 
         return per_video_embeddings
 
